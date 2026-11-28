@@ -84,7 +84,7 @@ func auditOwnMessage(action, chat, id, oldText, newText, result string) {
 		Time: time.Now().UTC().Format(time.RFC3339), Action: action, ChatJID: chat,
 		MessageID: id, OldText: oldText, NewText: newText, Result: result,
 	})
-	fmt.Fprintf(ownMessageAudit, "[own-message-audit] %s\n", line)
+	_, _ = fmt.Fprintf(ownMessageAudit, "[own-message-audit] %s\n", line) // a failed log write must not fail the request
 }
 
 // registerOwnMessageEndpoints adds /api/edit (new text for one of our text
