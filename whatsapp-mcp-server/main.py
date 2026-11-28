@@ -436,7 +436,13 @@ def send_reaction(
     return {"success": success, "message": status_message}
 
 
-@mcp.tool()
+# Edit/delete of our own sent messages is opt-in: only the Happy Webs business
+# MCP launcher sets WA_ALLOW_OWN_MESSAGE_CHANGES=1. The personal account's MCP
+# runs this same file and must not get delete-for-everyone over personal chats.
+_own_message_tool = mcp.tool() if os.environ.get("WA_ALLOW_OWN_MESSAGE_CHANGES") == "1" else (lambda f: f)
+
+
+@_own_message_tool
 def edit_message(chat_jid: str, message_id: str, new_text: str) -> dict[str, Any]:
     """Correct the text of a message YOU sent. Use it for a typo or a wrong detail.
 
@@ -458,7 +464,7 @@ def edit_message(chat_jid: str, message_id: str, new_text: str) -> dict[str, Any
     return {"success": success, "message": status_message}
 
 
-@mcp.tool()
+@_own_message_tool
 def delete_message(chat_jid: str, message_id: str) -> dict[str, Any]:
     """Delete a message YOU sent, for everyone in the chat. Use it for the wrong chat or wrong content.
 
