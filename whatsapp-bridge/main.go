@@ -35,6 +35,7 @@ import (
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
 	"go.mau.fi/whatsmeow/proto/waCompanionReg"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
@@ -226,6 +227,16 @@ func NewMessageStore() (*MessageStore, error) {
 			FOREIGN KEY (chat_jid) REFERENCES chats(jid)
 		);
 
+		-- who got / read / played the messages we sent: others' receipts, first time each
+		CREATE TABLE IF NOT EXISTS receipts (
+			message_id TEXT,
+			chat_jid TEXT,
+			reader TEXT,
+			type TEXT,
+			timestamp TIMESTAMP,
+			PRIMARY KEY (message_id, chat_jid, reader, type)
+		);
+
 		CREATE TABLE IF NOT EXISTS calls (
 			call_id TEXT,
 			chat_jid TEXT,
@@ -302,6 +313,12 @@ func ensureMessageStoreSchema(db *sql.DB) error {
 	}
 	if err := ensureColumn(db, "messages", "quoted_message_id", "TEXT"); err != nil {
 		return fmt.Errorf("failed to ensure messages.quoted_message_id column: %w", err)
+	}
+	if err := ensureColumn(db, "messages", "edited_at", "TIMESTAMP"); err != nil {
+		return fmt.Errorf("failed to ensure messages.edited_at column: %w", err)
+	}
+	if err := ensureColumn(db, "messages", "original_content", "TEXT"); err != nil {
+		return fmt.Errorf("failed to ensure messages.original_content column: %w", err)
 	}
 	return nil
 }
@@ -794,6 +811,20 @@ func (store *MessageStore) UpdateChatEphemeralSettings(jid string, expiration ui
 	return err
 }
 
+// StoreReceipt records a receipt someone else sent for messages we sent: delivered,
+// read or played, once per message, reader and type (the first time it came).
+// Times are stored in UTC so MIN()/ordering over the TEXT column is by instant.
+func (store *MessageStore) StoreReceipt(chatJID, reader, kind string, ids []string, at time.Time) error {
+	at = at.UTC()
+	for _, id := range ids {
+		if _, err := store.db.Exec(`INSERT OR IGNORE INTO receipts (message_id, chat_jid, reader, type, timestamp)
+			VALUES (?, ?, ?, ?, ?)`, id, chatJID, reader, kind, at); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // MarkChatRead records that we read the chat up to readAt. The marker merges
 // monotonically — out-of-order receipts and history-sync backfill can never
 // move it backwards and un-read a chat. Like UpdateChatEphemeralSettings it
@@ -843,6 +874,18 @@ func (store *MessageStore) GetMessageIsFromMe(id, chatJID string) (*bool, error)
 		return nil, err
 	}
 	return &isFromMe, nil
+}
+
+// GetMessageContent returns the stored text of a message, or "" when it is
+// unknown, for the preview of a quoted reply.
+func (store *MessageStore) GetMessageContent(id, chatJID string) string {
+	var content sql.NullString
+	if err := store.db.QueryRow(
+		"SELECT content FROM messages WHERE id = ? AND chat_jid = ?", id, chatJID,
+	).Scan(&content); err != nil {
+		return ""
+	}
+	return content.String
 }
 
 // bareSenderUser normalizes a phone/LID or full JID to the bare user part
@@ -988,6 +1031,23 @@ func (store *MessageStore) MarkMessageDeleted(messageID, chatJID string, deleted
 		`UPDATE messages SET deleted_at = ?
 		 WHERE id = ? AND chat_jid = ? AND deleted_at IS NULL`,
 		deletedAt, messageID, chatJID,
+	)
+	return err
+}
+
+// MarkMessageEdited applies a MESSAGE_EDIT to the target row: content becomes
+// the new text, edited_at the edit time, and original_content keeps the text
+// as first received (set once, so several edits still keep the first version).
+// Edits older than one already applied are ignored. Unknown targets are a
+// silent no-op, like MarkMessageDeleted. edited_at is stored in UTC so the
+// TEXT comparison orders instants correctly across UTC-offset (DST) changes.
+func (store *MessageStore) MarkMessageEdited(messageID, chatJID, newContent string, editedAt time.Time) error {
+	editedAt = editedAt.UTC()
+	_, err := store.db.Exec(
+		`UPDATE messages SET original_content = COALESCE(original_content, content),
+		   content = ?, edited_at = ?
+		 WHERE id = ? AND chat_jid = ? AND (edited_at IS NULL OR edited_at <= ?)`,
+		newContent, editedAt, messageID, chatJID, editedAt,
 	)
 	return err
 }
@@ -1504,6 +1564,45 @@ func handleMessageRevoke(messageStore *MessageStore, msg *waProto.Message, chatJ
 	}
 }
 
+// handleMessageEdit records a MESSAGE_EDIT (the sender changed a message
+// after sending it) on the target row, keeping the original text. Edits
+// arrive as a ProtocolMessage, possibly inside an EditedMessage wrapper that
+// whatsmeow has already unwrapped; their own content is empty, so without
+// this the edit was dropped and the store kept only the first version.
+// Current phone clients send edits as a SecretEncryptedMessage of type
+// MESSAGE_EDIT instead, encrypted with the original message's secret, which
+// whatsmeow keeps for the messages it received or sent and decrypts here.
+func handleMessageEdit(client *whatsmeow.Client, messageStore *MessageStore, evt *events.Message, chatJID string, logger waLog.Logger) {
+	var targetID string
+	var edited *waProto.Message
+	if enc := evt.Message.GetSecretEncryptedMessage(); enc != nil {
+		if enc.GetSecretEncType() != waE2E.SecretEncryptedMessage_MESSAGE_EDIT {
+			return
+		}
+		targetID = enc.GetTargetMessageKey().GetID()
+		dec, err := client.DecryptSecretEncryptedMessage(context.Background(), evt)
+		if err != nil {
+			logger.Warnf("Failed to decrypt edit of message %s in %s: %v", targetID, chatJID, err)
+			return
+		}
+		edited = dec
+		if p := dec.GetProtocolMessage(); p.GetType() == waProto.ProtocolMessage_MESSAGE_EDIT {
+			edited = p.GetEditedMessage()
+		}
+	} else if protoMsg := evt.Message.GetProtocolMessage(); protoMsg.GetType() == waProto.ProtocolMessage_MESSAGE_EDIT {
+		targetID, edited = protoMsg.GetKey().GetID(), protoMsg.GetEditedMessage()
+	} else {
+		return
+	}
+	newContent := extractTextContent(edited)
+	if targetID == "" || newContent == "" {
+		return
+	}
+	if err := messageStore.MarkMessageEdited(targetID, chatJID, newContent, evt.Info.Timestamp); err != nil {
+		logger.Warnf("Failed to record edit of message %s in %s: %v", targetID, chatJID, err)
+	}
+}
+
 // resolveRecipientJID parses a phone number or JID string and resolves PN -> LID
 // for personal chats before sending.
 func resolveRecipientJID(client *whatsmeow.Client, recipient string) (types.JID, error) {
@@ -1746,15 +1845,35 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		msg.Conversation = proto.String(message)
 	}
 
-	// Mentions in media captions live on the media message's own ContextInfo.
-	if len(mentionedJIDs) > 0 {
+	// Mentions and a quoted reply on a media message live on its own
+	// ContextInfo. The quote shows the original's text (or the caller's
+	// quoted_content, or the stored text of that message when none is given).
+	if len(mentionedJIDs) > 0 || (mediaPath != "" && quotedMsgID != "") {
+		ctx := &waProto.ContextInfo{MentionedJID: mentionedJIDs}
+		if mediaPath != "" && quotedMsgID != "" {
+			if quotedContent == "" && messageStore != nil {
+				quotedContent = messageStore.GetMessageContent(quotedMsgID, storageJID.String())
+			}
+			if quotedSenderJID == "" && messageStore != nil && client.Store != nil && client.Store.ID != nil {
+				// The caller did not name the quoted sender: a message the
+				// store knows is ours is quoted as ours.
+				if own, _ := messageStore.GetMessageIsFromMe(quotedMsgID, storageJID.String()); own != nil && *own {
+					quotedSenderJID = client.Store.ID.ToNonAD().String()
+				}
+			}
+			ctx.StanzaID = proto.String(quotedMsgID)
+			ctx.Participant = proto.String(quotedSenderJID)
+			ctx.QuotedMessage = &waProto.Message{Conversation: proto.String(quotedContent)}
+		}
 		switch {
 		case msg.ImageMessage != nil:
-			msg.ImageMessage.ContextInfo = &waProto.ContextInfo{MentionedJID: mentionedJIDs}
+			msg.ImageMessage.ContextInfo = ctx
 		case msg.VideoMessage != nil:
-			msg.VideoMessage.ContextInfo = &waProto.ContextInfo{MentionedJID: mentionedJIDs}
+			msg.VideoMessage.ContextInfo = ctx
 		case msg.DocumentMessage != nil:
-			msg.DocumentMessage.ContextInfo = &waProto.ContextInfo{MentionedJID: mentionedJIDs}
+			msg.DocumentMessage.ContextInfo = ctx
+		case msg.AudioMessage != nil:
+			msg.AudioMessage.ContextInfo = ctx
 		}
 	}
 
@@ -1989,6 +2108,26 @@ func resolveLIDChat(client *whatsmeow.Client, chat, senderAlt, recipientAlt type
 	return chat
 }
 
+// storeOthersReceipt records a receipt someone else sent for messages we sent
+// (delivered, read, played), under the phone-based chat and reader when the
+// LID maps to one. Other receipt types (sender, retry, ...) are ignored.
+func storeOthersReceipt(client *whatsmeow.Client, messageStore *MessageStore, v *events.Receipt, logger waLog.Logger) {
+	kind := map[types.ReceiptType]string{types.ReceiptTypeDelivered: "delivered",
+		types.ReceiptTypeRead: "read", types.ReceiptTypePlayed: "played"}[v.Type]
+	if kind == "" {
+		return
+	}
+	chatJID := resolveLIDChat(client, v.Chat, v.SenderAlt, v.RecipientAlt, v.IsFromMe).String()
+	reader := resolveUserJID(client, v.Sender, v.SenderAlt).User
+	ids := make([]string, len(v.MessageIDs))
+	for i, id := range v.MessageIDs {
+		ids[i] = string(id)
+	}
+	if err := messageStore.StoreReceipt(chatJID, reader, kind, ids, v.Timestamp); err != nil {
+		logger.Warnf("Failed to store receipt for %s: %v", chatJID, err)
+	}
+}
+
 // isSelfReadReceipt reports whether a receipt means WE read the chat (on this
 // or another device), as opposed to another user reading our outgoing message.
 // A DM self-read arrives as read-self; a group self-read arrives as a plain
@@ -2125,6 +2264,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	// inbound reactions, flag it unread — without any new message to show.
 	updateChatEphemeralSettingsFromProtocolMessage(messageStore, chatJID, msg.Message, msg.Info.Timestamp.Unix(), logger)
 	handleMessageRevoke(messageStore, msg.Message, chatJID, msg.Info.Timestamp.Unix(), logger)
+	handleMessageEdit(client, messageStore, msg, chatJID, logger)
 
 	// Backfill ephemeral state from any regular message's ContextInfo.
 	// EPHEMERAL_SETTING ProtocolMessages and GroupInfo events only fire on
@@ -3346,6 +3486,7 @@ func main() {
 	connection.client.Store(client)
 	connection.connect = func(ctx context.Context) error { return connection.client.Load().ConnectContext(ctx) }
 	connection.disconnect = func() { connection.client.Load().Disconnect() }
+	connection.socketAlive = func() bool { return connection.client.Load().IsConnected() }
 	connection.qrChannel = func(ctx context.Context) (<-chan whatsmeow.QRChannelItem, error) {
 		return connection.client.Load().GetQRChannel(ctx)
 	}
@@ -3403,6 +3544,8 @@ func main() {
 				if err := messageStore.MarkChatRead(chatJID, readAt); err != nil {
 					logger.Warnf("Failed to mark chat %s read: %v", chatJID, err)
 				}
+			} else if !v.IsFromMe {
+				storeOthersReceipt(client, messageStore, v, logger)
 			}
 
 		case *events.GroupInfo:

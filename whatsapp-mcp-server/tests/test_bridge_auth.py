@@ -248,9 +248,7 @@ def test_send_message_with_quoted_reply_includes_quote_fields(monkeypatch, tmp_p
     db = tmp_path / "messages.db"
     con = sqlite3.connect(db)
     con.execute("CREATE TABLE messages(id TEXT, chat_jid TEXT)")
-    con.execute(
-        "INSERT INTO messages VALUES('3AORIGINAL0000001','12025551234@s.whatsapp.net')"
-    )
+    con.execute("INSERT INTO messages VALUES('3AORIGINAL0000001','12025551234@s.whatsapp.net')")
     con.commit()
     con.close()
     monkeypatch.setattr(whatsapp, "MESSAGES_DB_PATH", str(db))

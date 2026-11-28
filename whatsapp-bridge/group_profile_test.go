@@ -31,7 +31,7 @@ func (f *profileFixture) GetProfilePictureInfo(_ context.Context, _ types.JID, p
 }
 func TestGroupProfileScope(t *testing.T) {
 	store := newTestMessageStore(t)
-	defer store.db.Close()
+	defer func() { _ = store.db.Close() }()
 	_, err := store.db.Exec("INSERT INTO messages(id,chat_jid,sender,content,is_from_me,timestamp) VALUES ('ask','123@g.us','447700900001','hello',0,'2026-10-30'),('self','123@g.us','447700900002','hello',1,'2026-10-30'),('private','other@g.us','447700900003','secret',0,'2026-10-30')")
 	if err != nil {
 		t.Fatal(err)

@@ -86,6 +86,10 @@ class Message:
     filename: str | None = None
     # ID of the message this one is replying to (NULL for non-replies).
     quoted_message_id: str | None = None
+    # When the sender edited it (MESSAGE_EDIT), and its text as first received;
+    # `content` is the current text. None for messages never edited.
+    edited_at: datetime | None = None
+    original_content: str | None = None
 
 
 @dataclass
@@ -177,6 +181,8 @@ def msg_to_dict(message: Message, include_sender_name: bool = True) -> dict[str,
         "media_type": message.media_type,
         "reaction_to_message_id": (message.filename if message.media_type == "reaction" else None),
         "quoted_message_id": message.quoted_message_id,
+        "edited_at": message.edited_at.isoformat() if message.edited_at else None,
+        "original_content": message.original_content,
     }
 
 
@@ -198,6 +204,24 @@ def chat_to_dict(chat: "Chat") -> dict[str, Any]:
 def contact_to_dict(contact: "Contact") -> dict[str, Any]:
     """Convert a Contact dataclass to a dictionary for JSON serialization."""
     return {"phone_number": contact.phone_number, "name": contact.name, "jid": contact.jid}
+
+
+def _edit_select(cursor: sqlite3.Cursor) -> str:
+    """SELECT expressions for messages.edited_at and messages.original_content, or
+    NULL literals for a store written by a bridge that predates edit tracking."""
+    columns = {row[1] for row in cursor.execute("PRAGMA table_info(messages)").fetchall()}
+    if {"edited_at", "original_content"} <= columns:
+        return "messages.edited_at, messages.original_content"
+    return "NULL, NULL"
+
+
+def _edit_fields(row: tuple, at: int) -> dict[str, Any]:
+    """Message() keyword arguments for the two edit columns starting at row[at]."""
+    edited = row[at] if len(row) > at else None
+    return {
+        "edited_at": datetime.fromisoformat(edited) if edited else None,
+        "original_content": row[at + 1] if len(row) > at + 1 else None,
+    }
 
 
 def _last_read_time_select(cursor: sqlite3.Cursor, table_alias: str) -> str:
@@ -571,7 +595,8 @@ def list_messages(
 
         # Build base query
         query_parts = [
-            "SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type, messages.quoted_message_id, messages.filename FROM messages"
+            "SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type, messages.quoted_message_id, messages.filename, "
+            f"{_edit_select(cursor)} FROM messages"
         ]
         query_parts.append("JOIN chats ON messages.chat_jid = chats.jid")
         where_clauses = []
@@ -631,6 +656,7 @@ def list_messages(
                 media_type=msg[7],
                 quoted_message_id=msg[8] if len(msg) > 8 else None,
                 filename=msg[9] if len(msg) > 9 else None,
+                **_edit_fields(msg, 10),
             )
             result.append(message)
 
@@ -665,6 +691,45 @@ def list_messages(
             conn.close()
 
 
+RECEIPT_RANK = {"delivered": 1, "read": 2, "played": 3}
+
+
+def get_message_receipts(message_id: str, chat_jid: str = "") -> list[dict[str, Any]]:
+    """Who received, read or played one of our sent messages: per reader the first
+    time of each receipt type, from the bridge's `receipts` table (empty for a store
+    whose bridge predates receipt tracking, or when nobody sent one yet; people who
+    turned read receipts off only ever show as delivered). `chat_jid` narrows to one
+    chat; message ids are unique in practice, so it can be left out."""
+    conn = _connect_messages_db()
+    try:
+        cursor = conn.cursor()
+        tables = {row[0] for row in cursor.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if "receipts" not in tables:
+            return []
+        rows = cursor.execute(
+            "SELECT chat_jid, reader, type, MIN(timestamp) FROM receipts "
+            "WHERE message_id = ? AND (? = '' OR chat_jid = ?) GROUP BY chat_jid, reader, type",
+            (message_id, chat_jid, chat_jid),
+        ).fetchall()
+    finally:
+        conn.close()
+    readers: dict[tuple[str, str], dict[str, str]] = {}
+    for chat, reader, kind, at in rows:
+        readers.setdefault((chat, reader), {})[kind] = at
+    return [
+        {
+            "chat_jid": chat,
+            "reader_phone": reader,
+            "reader_name": get_sender_name(reader),
+            "status": max(times, key=lambda k: RECEIPT_RANK.get(k, 0)),
+            "delivered_at": times.get("delivered"),
+            "read_at": times.get("read"),
+            "played_at": times.get("played"),
+        }
+        for (chat, reader), times in sorted(readers.items())
+    ]
+
+
 def get_message_context(message_id: str, before: int = 5, after: int = 5) -> MessageContext:
     """Get context around a specific message."""
     try:
@@ -673,8 +738,8 @@ def get_message_context(message_id: str, before: int = 5, after: int = 5) -> Mes
 
         # Get the target message first
         cursor.execute(
-            """
-            SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.chat_jid, messages.media_type, messages.quoted_message_id, messages.filename
+            f"""
+            SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.chat_jid, messages.media_type, messages.quoted_message_id, messages.filename, {_edit_select(cursor)}
             FROM messages
             JOIN chats ON messages.chat_jid = chats.jid
             WHERE messages.id = ?
@@ -697,12 +762,13 @@ def get_message_context(message_id: str, before: int = 5, after: int = 5) -> Mes
             media_type=msg_data[8],
             quoted_message_id=msg_data[9] if len(msg_data) > 9 else None,
             filename=msg_data[10] if len(msg_data) > 10 else None,
+            **_edit_fields(msg_data, 11),
         )
 
         # Get messages before
         cursor.execute(
-            """
-            SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type, messages.quoted_message_id, messages.filename
+            f"""
+            SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type, messages.quoted_message_id, messages.filename, {_edit_select(cursor)}
             FROM messages
             JOIN chats ON messages.chat_jid = chats.jid
             WHERE messages.chat_jid = ? AND julianday(messages.timestamp) < julianday(?)
@@ -726,13 +792,14 @@ def get_message_context(message_id: str, before: int = 5, after: int = 5) -> Mes
                     media_type=msg[7],
                     quoted_message_id=msg[8] if len(msg) > 8 else None,
                     filename=msg[9] if len(msg) > 9 else None,
+                    **_edit_fields(msg, 10),
                 )
             )
 
         # Get messages after
         cursor.execute(
-            """
-            SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type, messages.quoted_message_id, messages.filename
+            f"""
+            SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type, messages.quoted_message_id, messages.filename, {_edit_select(cursor)}
             FROM messages
             JOIN chats ON messages.chat_jid = chats.jid
             WHERE messages.chat_jid = ? AND julianday(messages.timestamp) > julianday(?)
@@ -756,6 +823,7 @@ def get_message_context(message_id: str, before: int = 5, after: int = 5) -> Mes
                     media_type=msg[7],
                     quoted_message_id=msg[8] if len(msg) > 8 else None,
                     filename=msg[9] if len(msg) > 9 else None,
+                    **_edit_fields(msg, 10),
                 )
             )
 
@@ -1180,10 +1248,10 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> dict[str, Any] | Non
             conn.close()
 
 
-
 def _send_disabled() -> bool:
     """Verifier/judge seats are read-only by capability, not by brief."""
     return os.getenv("WA_SEND_DISABLED") == "1"
+
 
 def _quoted_block_reason(recipient: str, quoted_message_id: str) -> str | None:
     qid = (quoted_message_id or "").strip()
@@ -1206,6 +1274,7 @@ def _quoted_block_reason(recipient: str, quoted_message_id: str) -> str | None:
     if row is None:
         return f"quoted id {qid[:40]} not in chat {chat}"
     return None
+
 
 def send_message(
     recipient: str,
@@ -1265,7 +1334,13 @@ def send_message(
         return False, f"Unexpected error: {str(e)}"
 
 
-def send_file(recipient: str, media_path: str, caption: str = "") -> tuple[bool, str]:
+def send_file(
+    recipient: str,
+    media_path: str,
+    caption: str = "",
+    quoted_message_id: str = "",
+    quoted_sender_jid: str = "",
+) -> tuple[bool, str]:
     """Send a media file (image, video, document) with an optional caption.
 
     The bridge populates the WA media-message Caption field from `message`, so
@@ -1291,10 +1366,19 @@ def send_file(recipient: str, media_path: str, caption: str = "") -> tuple[bool,
             if staff_signoff.internal_protocol_reason(caption):
                 return False, "outbound blocked: internal protocol"
 
+        # Same fail-closed quote check as send_message: the id must be a real message in this chat.
+        if quoted_message_id:
+            block = _quoted_block_reason(recipient, quoted_message_id)
+            if block:
+                return False, f"outbound blocked: {block}"
+
         url = f"{WHATSAPP_API_BASE_URL}/send"
         payload = {"recipient": recipient, "media_path": media_path}
         if caption:
             payload["message"] = caption
+        if quoted_message_id:
+            payload["quoted_message_id"] = quoted_message_id
+            payload["quoted_sender_jid"] = quoted_sender_jid
 
         response = requests.post(url, json=payload, headers=_bridge_headers())
 
@@ -1313,7 +1397,12 @@ def send_file(recipient: str, media_path: str, caption: str = "") -> tuple[bool,
         return False, f"Unexpected error: {str(e)}"
 
 
-def send_audio_message(recipient: str, media_path: str) -> tuple[bool, str]:
+def send_audio_message(
+    recipient: str,
+    media_path: str,
+    quoted_message_id: str = "",
+    quoted_sender_jid: str = "",
+) -> tuple[bool, str]:
     try:
         # Validate input
         if not recipient:
@@ -1328,6 +1417,11 @@ def send_audio_message(recipient: str, media_path: str) -> tuple[bool, str]:
         if _send_disabled():
             return False, "outbound blocked: WA_SEND_DISABLED (read-only seat)"
 
+        if quoted_message_id:
+            block = _quoted_block_reason(recipient, quoted_message_id)
+            if block:
+                return False, f"outbound blocked: {block}"
+
         converted_path: str | None = None
         if not media_path.endswith(".ogg"):
             try:
@@ -1339,6 +1433,9 @@ def send_audio_message(recipient: str, media_path: str) -> tuple[bool, str]:
         try:
             url = f"{WHATSAPP_API_BASE_URL}/send"
             payload = {"recipient": recipient, "media_path": media_path}
+            if quoted_message_id:
+                payload["quoted_message_id"] = quoted_message_id
+                payload["quoted_sender_jid"] = quoted_sender_jid
 
             response = requests.post(url, json=payload, headers=_bridge_headers())
 

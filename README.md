@@ -209,6 +209,8 @@ Send a text message to a contact or group, optionally as a quoted reply.
 
 Inbound quoted replies are stored automatically. The `quoted_message_id` field in each message returned by `list_messages` indicates which message it is replying to (or `null` for non-replies).
 
+Edited messages are stored too: `content` is the current text, `edited_at` when the sender last edited it and `original_content` the text as first received (both `null` for messages never edited). Stores from an older bridge simply report every message as unedited.
+
 **Natural Language Examples:**
 
 - "Send 'Hello!' to +1234567890"
@@ -232,6 +234,28 @@ automatically.
 
 - "Mark those messages as read"
 - "Mark the last three messages from Alice in the team group as read"
+
+#### `get_message_receipts`
+
+Who received and who read a message you sent (WhatsApp's ticks). The bridge
+records the receipts other people send for your messages (delivered, read, played
+for voice notes) in the `receipts` table of `messages.db`; this tool returns one
+entry per reader with their furthest `status` and when each receipt first arrived
+(`delivered_at`, `read_at`, `played_at`, `null` when not received).
+
+**Parameters:**
+
+- `message_id` (required): ID of a message you sent
+- `chat_jid` (optional): JID of its chat (1:1 or group); message IDs are unique in practice
+
+Receipts are recorded from the bridge version that tracks them onward (WhatsApp
+doesn't resend old ones), so an empty list also means "no receipt has arrived yet".
+People who turned read receipts off only ever show as delivered.
+
+**Natural Language Examples:**
+
+- "Has Alice read my last message?"
+- "Who in the team group has read the meeting reminder?"
 
 #### `send_reaction`
 
@@ -284,6 +308,10 @@ attachments sent by older bridge versions or prevent WhatsApp media expiry.
 - `recipient` (required): Phone number or group JID
 - `file_path` (required): Path to the file
 - `caption` (optional): Caption for the media
+- `quoted_message_id` (optional): ID of a message in the same chat to quote; the file
+  arrives as a reply to it (the preview is that message's stored text)
+- `quoted_sender_jid` (optional): Full JID of the quoted message's author. Needed for
+  group replies to someone else's message; not needed when quoting your own
 
 The bridge only reads files inside configured media roots. By default this is
 `~/.local/share/whatsapp-mcp/outbox`; set `WHATSAPP_MEDIA_ROOTS` to allow
@@ -300,6 +328,9 @@ Send a voice message (automatically converts to Opus .ogg format).
 
 - `recipient` (required): Phone number or group JID
 - `file_path` (required): Path to audio file
+- `quoted_message_id` (optional): ID of a message in the same chat to reply to with the
+  voice message
+- `quoted_sender_jid` (optional): As for `send_file`
 
 Converted audio is sent through the same media-path confinement as
 `send_file`.
