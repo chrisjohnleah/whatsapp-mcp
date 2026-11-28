@@ -189,7 +189,8 @@ func sendOwnMessageChange(w http.ResponseWriter, client *whatsmeow.Client, store
 	if revoke {
 		err = store.MarkMessageDeleted(req.MessageID, chat, resp.Timestamp)
 	} else {
-		err = store.MarkMessageEdited(req.MessageID, chat, req.Text, resp.Timestamp)
+		// Our own edit: is_from_me=1 passes the author check added in #5.
+		_, err = store.MarkMessageEdited(req.MessageID, chat, newText, resp.Timestamp, true, "")
 	}
 	if err != nil {
 		result = "ok, but the store was not updated: " + err.Error()
