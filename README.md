@@ -209,7 +209,7 @@ Send a text message to a contact or group, optionally as a quoted reply.
 
 Inbound quoted replies are stored automatically. The `quoted_message_id` field in each message returned by `list_messages` indicates which message it is replying to (or `null` for non-replies).
 
-Edited messages are stored too: `content` is the current text, `edited_at` when the sender last edited it and `original_content` the text as first received (both `null` for messages never edited). Stores from an older bridge simply report every message as unedited.
+Edited messages are stored too: `content` is the current text, `edited_at` when the sender last edited it and `original_content` the text as first received (both `null` for messages never edited). A message deleted for everyone keeps its text and has `deleted_at` set (`null` otherwise). Stores from an older bridge simply report every message as unedited and undeleted.
 
 **Natural Language Examples:**
 
@@ -292,6 +292,26 @@ When webhook forwarding is enabled, inbound reactions are also posted to `WEBHOO
 
 - "React to that message with a thumbs up"
 - "Remove my reaction from the last message in the group chat"
+
+#### `edit_message` and `delete_message`
+
+Correct (`edit_message`) or delete for everyone (`delete_message`) a message **you** sent.
+
+**Parameters:**
+
+- `chat_jid` (required): Chat the message is in (phone JID or group JID)
+- `message_id` (required): ID of the message, from `list_messages` (`is_from_me` must be true)
+- `new_text` (`edit_message` only, required): The full replacement text
+
+The bridge (`POST /api/edit`, `POST /api/revoke`) enforces the rules, not just the MCP server:
+
+- Only a stored message in that chat with `is_from_me = 1` that is not already deleted. Other people's messages, unknown or fixture IDs, IDs from another chat and reactions are refused (404/400).
+- WhatsApp's published limits: an edit within **15 minutes** of sending, text messages only; delete for everyone within about **2 days** (48 hours). Past them the bridge answers 409 `Too late: …` rather than failing silently.
+- `WA_SEND_DISABLED=1` blocks both tools, like every send path. Edited text gets the staff sign-off and the internal-protocol filter, like `send_message`.
+- The store updates at once: an edit sets `content`, `edited_at` and keeps `original_content`; a delete sets `deleted_at` and keeps the text as an audit trail. `list_messages` returns `edited_at`, `original_content` and `deleted_at`.
+- Every attempt, refused ones included, writes one `[own-message-audit] {…}` JSON line (time, action, chat, ID, old and new text, result) to the bridge log.
+
+Recipients see an "edited" label on an edited message and "This message was deleted" in place of a deleted one.
 
 #### `send_file`
 

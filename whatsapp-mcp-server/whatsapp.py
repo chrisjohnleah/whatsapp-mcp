@@ -90,6 +90,9 @@ class Message:
     # `content` is the current text. None for messages never edited.
     edited_at: datetime | None = None
     original_content: str | None = None
+    # When the message was deleted for everyone; `content` keeps the text as an
+    # audit trail. None for messages never deleted.
+    deleted_at: datetime | None = None
 
 
 @dataclass
@@ -183,6 +186,7 @@ def msg_to_dict(message: Message, include_sender_name: bool = True) -> dict[str,
         "quoted_message_id": message.quoted_message_id,
         "edited_at": message.edited_at.isoformat() if message.edited_at else None,
         "original_content": message.original_content,
+        "deleted_at": message.deleted_at.isoformat() if message.deleted_at else None,
     }
 
 
@@ -207,20 +211,22 @@ def contact_to_dict(contact: "Contact") -> dict[str, Any]:
 
 
 def _edit_select(cursor: sqlite3.Cursor) -> str:
-    """SELECT expressions for messages.edited_at and messages.original_content, or
-    NULL literals for a store written by a bridge that predates edit tracking."""
+    """SELECT expressions for messages.edited_at, original_content and deleted_at,
+    each a NULL literal when a store written by an older bridge lacks the column."""
     columns = {row[1] for row in cursor.execute("PRAGMA table_info(messages)").fetchall()}
-    if {"edited_at", "original_content"} <= columns:
-        return "messages.edited_at, messages.original_content"
-    return "NULL, NULL"
+    return ", ".join(
+        f"messages.{c}" if c in columns else "NULL" for c in ("edited_at", "original_content", "deleted_at")
+    )
 
 
 def _edit_fields(row: tuple, at: int) -> dict[str, Any]:
-    """Message() keyword arguments for the two edit columns starting at row[at]."""
+    """Message() keyword arguments for the three edit/delete columns starting at row[at]."""
     edited = row[at] if len(row) > at else None
+    deleted = row[at + 2] if len(row) > at + 2 else None
     return {
         "edited_at": datetime.fromisoformat(edited) if edited else None,
         "original_content": row[at + 1] if len(row) > at + 1 else None,
+        "deleted_at": datetime.fromisoformat(deleted) if deleted else None,
     }
 
 
@@ -1515,6 +1521,76 @@ def send_reaction(
         return False, f"Error parsing response: {response.text}"
     except Exception as e:
         return False, f"Unexpected error: {str(e)}"
+
+
+def _own_message_block_reason(chat_jid: str, message_id: str) -> str | None:
+    """Why an edit or delete must not go to the bridge, or None. The bridge makes the
+    same check against its own store and is the authority; this fails earlier, clearly."""
+    if message_id.upper().startswith("MSG-"):
+        return f"fixture message id {message_id[:40]}"
+    try:
+        con = _connect_messages_db()
+        try:
+            row = con.execute(
+                "SELECT is_from_me FROM messages WHERE id=? AND chat_jid=? LIMIT 1",
+                (message_id, chat_jid),
+            ).fetchone()
+        finally:
+            con.close()
+    except Exception as exc:
+        return f"own-message check failed: {exc}"
+    if row is None:
+        return f"message {message_id[:40]} not in chat {chat_jid}"
+    if not row[0]:
+        return f"message {message_id[:40]} was not sent by us"
+    return None
+
+
+def _change_own_message(action: str, chat_jid: str, message_id: str, payload: dict[str, Any]) -> tuple[bool, str]:
+    """POST an edit (action "edit") or delete-for-everyone ("revoke") of one of our own
+    messages. The bridge refuses anything else and anything outside WhatsApp's windows
+    (edit 15 minutes, delete about 2 days), and logs every attempt with the old text."""
+    try:
+        if not chat_jid or not message_id:
+            return False, "chat_jid and message_id must be provided"
+        if _send_disabled():
+            return False, "outbound blocked: WA_SEND_DISABLED (read-only seat)"
+        if "@" not in chat_jid:
+            chat_jid = f"{chat_jid}@s.whatsapp.net"
+        block = _own_message_block_reason(chat_jid, message_id)
+        if block:
+            return False, f"refused: {block}"
+
+        response = requests.post(
+            f"{WHATSAPP_API_BASE_URL}/{action}",
+            json={"chat_jid": chat_jid, "message_id": message_id, **payload},
+            headers=_bridge_headers(),
+        )
+        if response.status_code == 200:
+            return True, "Message edited" if action == "edit" else "Message deleted for everyone"
+        if response.status_code in (400, 403, 404, 409):
+            return False, f"refused: {response.text.strip()}"
+        return False, f"Error: HTTP {response.status_code} - {response.text}"
+
+    except requests.RequestException as e:
+        return False, f"Request error: {str(e)}"
+    except Exception as e:
+        return False, f"Unexpected error: {str(e)}"
+
+
+def edit_message(chat_jid: str, message_id: str, new_text: str) -> tuple[bool, str]:
+    """Replace the text of a message we sent (WhatsApp allows it within 15 minutes)."""
+    if not (new_text or "").strip():
+        return False, "new_text must be provided"
+    new_text = staff_signoff.apply_staff_signoff(new_text, chat_jid)  # keep the staff sign-off, as send_message does
+    if staff_signoff.internal_protocol_reason(new_text):
+        return False, "outbound blocked: internal protocol"
+    return _change_own_message("edit", chat_jid, message_id, {"text": new_text})
+
+
+def delete_message(chat_jid: str, message_id: str) -> tuple[bool, str]:
+    """Delete a message we sent for everyone (WhatsApp allows it for about 2 days)."""
+    return _change_own_message("revoke", chat_jid, message_id, {})
 
 
 def mark_as_read(
