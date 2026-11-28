@@ -2774,6 +2774,7 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 
 	// On-demand history sync endpoint (see history_ondemand.go)
 	registerHistoryEndpoint(mux, auth, client, messageStore)
+	registerOwnMessageEndpoints(mux, auth, client, messageStore)
 	mux.HandleFunc("/api/group-profile", auth(groupProfileHandler(client, messageStore)))
 
 	// Health check endpoint

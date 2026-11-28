@@ -16,7 +16,13 @@ from whatsapp import (
     msg_to_dict,
 )
 from whatsapp import (
+    delete_message as whatsapp_delete_message,
+)
+from whatsapp import (
     download_media as whatsapp_download_media,
+)
+from whatsapp import (
+    edit_message as whatsapp_edit_message,
 )
 from whatsapp import (
     get_chat as whatsapp_get_chat,
@@ -203,6 +209,7 @@ def list_messages(
     Each message includes sender_display showing "Name (phone)" for easy identification.
     A message its sender edited shows the current text in `content`, plus `edited_at`
     and `original_content` (the first version); both are null for messages never edited.
+    A message deleted for everyone keeps its text and has `deleted_at` set (null otherwise).
 
     Args:
         after: ISO-8601 date string (e.g., "2026-01-01" or "2026-01-01T09:00:00")
@@ -426,6 +433,49 @@ def send_reaction(
         A dictionary containing success status and a status message
     """
     success, status_message = whatsapp_send_reaction(recipient, message_id, emoji, from_me, sender_jid)
+    return {"success": success, "message": status_message}
+
+
+@mcp.tool()
+def edit_message(chat_jid: str, message_id: str, new_text: str) -> dict[str, Any]:
+    """Correct the text of a message YOU sent. Use it for a typo or a wrong detail.
+
+    Only a text message we sent in that chat, within 15 minutes of sending (WhatsApp's
+    limit). Anything else is refused with the reason. The recipient sees the new text with
+    an "edited" label. Never use it to rewrite a message the other person has already replied
+    to or acted on; send a new message saying what changed instead. If the meaning changed,
+    say so. Every edit is logged with the old and new text.
+
+    Args:
+        chat_jid: The chat the message is in (e.g., "12025551234@s.whatsapp.net" or a group JID)
+        message_id: ID of the message to edit (from list_messages; is_from_me must be true)
+        new_text: The full replacement text
+
+    Returns:
+        A dictionary containing success status and a status message
+    """
+    success, status_message = whatsapp_edit_message(chat_jid, message_id, new_text)
+    return {"success": success, "message": status_message}
+
+
+@mcp.tool()
+def delete_message(chat_jid: str, message_id: str) -> dict[str, Any]:
+    """Delete a message YOU sent, for everyone in the chat. Use it for the wrong chat or wrong content.
+
+    Only a message we sent in that chat, within about 2 days of sending (WhatsApp's limit).
+    Anything else is refused with the reason. Recipients still see "This message was deleted",
+    and the bridge keeps the text with a deleted_at time (list_messages shows both). Never use
+    it to hide a message the other person has already replied to or acted on. Every delete is
+    logged with the text.
+
+    Args:
+        chat_jid: The chat the message is in (e.g., "12025551234@s.whatsapp.net" or a group JID)
+        message_id: ID of the message to delete (from list_messages; is_from_me must be true)
+
+    Returns:
+        A dictionary containing success status and a status message
+    """
+    success, status_message = whatsapp_delete_message(chat_jid, message_id)
     return {"success": success, "message": status_message}
 
 
