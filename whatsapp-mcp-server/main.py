@@ -201,6 +201,8 @@ def list_messages(
     """Get WhatsApp messages matching specified criteria with optional context.
 
     Each message includes sender_display showing "Name (phone)" for easy identification.
+    A message its sender edited shows the current text in `content`, plus `edited_at`
+    and `original_content` (the first version); both are null for messages never edited.
 
     Args:
         after: ISO-8601 date string (e.g., "2026-01-01" or "2026-01-01T09:00:00")
@@ -341,18 +343,22 @@ def get_message_context(message_id: str, before: int = 5, after: int = 5) -> dic
 
 
 @mcp.tool()
-def get_message_receipts(message_id: str, chat_jid: str) -> dict[str, Any]:
+def get_message_receipts(message_id: str, chat_jid: str = "") -> dict[str, Any]:
     """Who received and who read one of your sent WhatsApp messages (blue ticks).
+
+    Check this before chasing someone: it shows whether they have read what you sent.
 
     Args:
         message_id: The ID of a message you sent
-        chat_jid: The JID of its chat (1:1 or group)
+        chat_jid: The JID of its chat (1:1 or group). Optional.
 
     Returns:
-        {"receipts": [...]}: per reader their furthest status ("delivered", "read",
-        or "played" for voice notes) and when it came. Recorded only from the
-        bridge version that tracks receipts onward; people who disabled read
-        receipts only ever show as delivered.
+        {"receipts": [...]}: one entry per reader with chat_jid, reader_phone,
+        reader_name, status (furthest of "delivered", "read", "played" for voice
+        notes) and delivered_at / read_at / played_at (first time each came, else
+        null). Only receipts recorded since the bridge started tracking them exist
+        (WhatsApp doesn't resend old ones); people who disabled read receipts only
+        ever show as delivered, and an empty list means no receipt has arrived yet.
     """
     return {"receipts": whatsapp_get_message_receipts(message_id, chat_jid)}
 
@@ -453,7 +459,13 @@ def mark_as_read(
 
 
 @mcp.tool()
-def send_file(recipient: str, media_path: str, caption: str = "") -> dict[str, Any]:
+def send_file(
+    recipient: str,
+    media_path: str,
+    caption: str = "",
+    quoted_message_id: str = "",
+    quoted_sender_jid: str = "",
+) -> dict[str, Any]:
     """Send a file (image, video, document) via WhatsApp, optionally with a caption.
 
     When `caption` is provided, the file and text arrive as a single
@@ -466,29 +478,41 @@ def send_file(recipient: str, media_path: str, caption: str = "") -> dict[str, A
         media_path: Absolute path to the media file (image, video, document)
         caption: Optional text rendered with the file as a caption. Omit for a
                  bare attachment.
+        quoted_message_id: ID of a message in this chat to reply to (optional). The file
+                           arrives as a quoted reply; the preview is that message's stored text.
+        quoted_sender_jid: Full JID of the author of the quoted message. Required for
+                           group replies to someone else's message; not needed when quoting your own.
 
     Returns:
         A dictionary containing success status and a status message
     """
 
     # Call the whatsapp_send_file function
-    success, status_message = whatsapp_send_file(recipient, media_path, caption)
+    success, status_message = whatsapp_send_file(recipient, media_path, caption, quoted_message_id, quoted_sender_jid)
     return {"success": success, "message": status_message}
 
 
 @mcp.tool()
-def send_audio_message(recipient: str, media_path: str) -> dict[str, Any]:
+def send_audio_message(
+    recipient: str,
+    media_path: str,
+    quoted_message_id: str = "",
+    quoted_sender_jid: str = "",
+) -> dict[str, Any]:
     """Send any audio file as a WhatsApp audio message to the specified recipient. For group messages use the JID. If it errors due to ffmpeg not being installed, use send_file instead.
 
     Args:
         recipient: The recipient - either a phone number with country code but no + or other symbols,
                  or a JID (e.g., "123456789@s.whatsapp.net" or a group JID like "123456789@g.us")
         media_path: The absolute path to the audio file to send (will be converted to Opus .ogg if it's not a .ogg file)
+        quoted_message_id: ID of a message in this chat to reply to (optional), e.g. answer a group post with a voice note.
+        quoted_sender_jid: Full JID of the author of the quoted message. Required for
+                           group replies to someone else's message; not needed when quoting your own.
 
     Returns:
         A dictionary containing success status and a status message
     """
-    success, status_message = whatsapp_audio_voice_message(recipient, media_path)
+    success, status_message = whatsapp_audio_voice_message(recipient, media_path, quoted_message_id, quoted_sender_jid)
     return {"success": success, "message": status_message}
 
 

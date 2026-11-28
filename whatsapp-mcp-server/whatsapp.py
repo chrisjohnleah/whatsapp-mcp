@@ -694,30 +694,39 @@ def list_messages(
 RECEIPT_RANK = {"delivered": 1, "read": 2, "played": 3}
 
 
-def get_message_receipts(message_id: str, chat_jid: str) -> list[dict[str, Any]]:
-    """Who received, read or played one of our sent messages: each reader's furthest
-    receipt with when it first came, from the bridge's `receipts` table (empty for a
-    store whose bridge predates receipt tracking, or when nobody sent one yet;
-    people who turned read receipts off only ever show as delivered)."""
-    conn = sqlite3.connect(MESSAGES_DB_PATH)
+def get_message_receipts(message_id: str, chat_jid: str = "") -> list[dict[str, Any]]:
+    """Who received, read or played one of our sent messages: per reader the first
+    time of each receipt type, from the bridge's `receipts` table (empty for a store
+    whose bridge predates receipt tracking, or when nobody sent one yet; people who
+    turned read receipts off only ever show as delivered). `chat_jid` narrows to one
+    chat; message ids are unique in practice, so it can be left out."""
+    conn = _connect_messages_db()
     try:
         cursor = conn.cursor()
         tables = {row[0] for row in cursor.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         if "receipts" not in tables:
             return []
         rows = cursor.execute(
-            "SELECT reader, type, MIN(timestamp) FROM receipts WHERE message_id = ? AND chat_jid = ? GROUP BY reader, type",
-            (message_id, chat_jid),
+            "SELECT chat_jid, reader, type, MIN(timestamp) FROM receipts "
+            "WHERE message_id = ? AND (? = '' OR chat_jid = ?) GROUP BY chat_jid, reader, type",
+            (message_id, chat_jid, chat_jid),
         ).fetchall()
     finally:
         conn.close()
-    best: dict[str, tuple[str, str]] = {}
-    for reader, kind, at in rows:
-        if reader not in best or RECEIPT_RANK.get(kind, 0) > RECEIPT_RANK.get(best[reader][0], 0):
-            best[reader] = (kind, at)
+    readers: dict[tuple[str, str], dict[str, str]] = {}
+    for chat, reader, kind, at in rows:
+        readers.setdefault((chat, reader), {})[kind] = at
     return [
-        {"reader_phone": reader, "reader_name": get_sender_name(reader), "status": kind, "at": at}
-        for reader, (kind, at) in sorted(best.items())
+        {
+            "chat_jid": chat,
+            "reader_phone": reader,
+            "reader_name": get_sender_name(reader),
+            "status": max(times, key=lambda k: RECEIPT_RANK.get(k, 0)),
+            "delivered_at": times.get("delivered"),
+            "read_at": times.get("read"),
+            "played_at": times.get("played"),
+        }
+        for (chat, reader), times in sorted(readers.items())
     ]
 
 
@@ -1239,10 +1248,10 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> dict[str, Any] | Non
             conn.close()
 
 
-
 def _send_disabled() -> bool:
     """Verifier/judge seats are read-only by capability, not by brief."""
     return os.getenv("WA_SEND_DISABLED") == "1"
+
 
 def _quoted_block_reason(recipient: str, quoted_message_id: str) -> str | None:
     qid = (quoted_message_id or "").strip()
@@ -1265,6 +1274,7 @@ def _quoted_block_reason(recipient: str, quoted_message_id: str) -> str | None:
     if row is None:
         return f"quoted id {qid[:40]} not in chat {chat}"
     return None
+
 
 def send_message(
     recipient: str,
@@ -1324,7 +1334,13 @@ def send_message(
         return False, f"Unexpected error: {str(e)}"
 
 
-def send_file(recipient: str, media_path: str, caption: str = "") -> tuple[bool, str]:
+def send_file(
+    recipient: str,
+    media_path: str,
+    caption: str = "",
+    quoted_message_id: str = "",
+    quoted_sender_jid: str = "",
+) -> tuple[bool, str]:
     """Send a media file (image, video, document) with an optional caption.
 
     The bridge populates the WA media-message Caption field from `message`, so
@@ -1350,10 +1366,19 @@ def send_file(recipient: str, media_path: str, caption: str = "") -> tuple[bool,
             if staff_signoff.internal_protocol_reason(caption):
                 return False, "outbound blocked: internal protocol"
 
+        # Same fail-closed quote check as send_message: the id must be a real message in this chat.
+        if quoted_message_id:
+            block = _quoted_block_reason(recipient, quoted_message_id)
+            if block:
+                return False, f"outbound blocked: {block}"
+
         url = f"{WHATSAPP_API_BASE_URL}/send"
         payload = {"recipient": recipient, "media_path": media_path}
         if caption:
             payload["message"] = caption
+        if quoted_message_id:
+            payload["quoted_message_id"] = quoted_message_id
+            payload["quoted_sender_jid"] = quoted_sender_jid
 
         response = requests.post(url, json=payload, headers=_bridge_headers())
 
@@ -1372,7 +1397,12 @@ def send_file(recipient: str, media_path: str, caption: str = "") -> tuple[bool,
         return False, f"Unexpected error: {str(e)}"
 
 
-def send_audio_message(recipient: str, media_path: str) -> tuple[bool, str]:
+def send_audio_message(
+    recipient: str,
+    media_path: str,
+    quoted_message_id: str = "",
+    quoted_sender_jid: str = "",
+) -> tuple[bool, str]:
     try:
         # Validate input
         if not recipient:
@@ -1387,6 +1417,11 @@ def send_audio_message(recipient: str, media_path: str) -> tuple[bool, str]:
         if _send_disabled():
             return False, "outbound blocked: WA_SEND_DISABLED (read-only seat)"
 
+        if quoted_message_id:
+            block = _quoted_block_reason(recipient, quoted_message_id)
+            if block:
+                return False, f"outbound blocked: {block}"
+
         converted_path: str | None = None
         if not media_path.endswith(".ogg"):
             try:
@@ -1398,6 +1433,9 @@ def send_audio_message(recipient: str, media_path: str) -> tuple[bool, str]:
         try:
             url = f"{WHATSAPP_API_BASE_URL}/send"
             payload = {"recipient": recipient, "media_path": media_path}
+            if quoted_message_id:
+                payload["quoted_message_id"] = quoted_message_id
+                payload["quoted_sender_jid"] = quoted_sender_jid
 
             response = requests.post(url, json=payload, headers=_bridge_headers())
 

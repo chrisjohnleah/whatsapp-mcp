@@ -811,11 +811,6 @@ func (store *MessageStore) UpdateChatEphemeralSettings(jid string, expiration ui
 	return err
 }
 
-// MarkChatRead records that we read the chat up to readAt. The marker merges
-// monotonically — out-of-order receipts and history-sync backfill can never
-// move it backwards and un-read a chat. Like UpdateChatEphemeralSettings it
-// inserts only its own column, leaving name/last_message_time NULL so a receipt
-// arriving before any StoreChat call doesn't fabricate placeholder metadata.
 // StoreReceipt records a receipt someone else sent for messages we sent: delivered,
 // read or played, once per message, reader and type (the first time it came).
 // Times are stored in UTC so MIN()/ordering over the TEXT column is by instant.
@@ -830,6 +825,11 @@ func (store *MessageStore) StoreReceipt(chatJID, reader, kind string, ids []stri
 	return nil
 }
 
+// MarkChatRead records that we read the chat up to readAt. The marker merges
+// monotonically — out-of-order receipts and history-sync backfill can never
+// move it backwards and un-read a chat. Like UpdateChatEphemeralSettings it
+// inserts only its own column, leaving name/last_message_time NULL so a receipt
+// arriving before any StoreChat call doesn't fabricate placeholder metadata.
 func (store *MessageStore) MarkChatRead(jid string, readAt time.Time) error {
 	_, err := store.db.Exec(
 		`INSERT INTO chats (jid, last_read_time)
@@ -2106,6 +2106,26 @@ func resolveLIDChat(client *whatsmeow.Client, chat, senderAlt, recipientAlt type
 
 	fmt.Printf("Warning: could not resolve LID chat %s to phone JID\n", chat)
 	return chat
+}
+
+// storeOthersReceipt records a receipt someone else sent for messages we sent
+// (delivered, read, played), under the phone-based chat and reader when the
+// LID maps to one. Other receipt types (sender, retry, ...) are ignored.
+func storeOthersReceipt(client *whatsmeow.Client, messageStore *MessageStore, v *events.Receipt, logger waLog.Logger) {
+	kind := map[types.ReceiptType]string{types.ReceiptTypeDelivered: "delivered",
+		types.ReceiptTypeRead: "read", types.ReceiptTypePlayed: "played"}[v.Type]
+	if kind == "" {
+		return
+	}
+	chatJID := resolveLIDChat(client, v.Chat, v.SenderAlt, v.RecipientAlt, v.IsFromMe).String()
+	reader := resolveUserJID(client, v.Sender, v.SenderAlt).User
+	ids := make([]string, len(v.MessageIDs))
+	for i, id := range v.MessageIDs {
+		ids[i] = string(id)
+	}
+	if err := messageStore.StoreReceipt(chatJID, reader, kind, ids, v.Timestamp); err != nil {
+		logger.Warnf("Failed to store receipt for %s: %v", chatJID, err)
+	}
 }
 
 // isSelfReadReceipt reports whether a receipt means WE read the chat (on this
@@ -3525,20 +3545,7 @@ func main() {
 					logger.Warnf("Failed to mark chat %s read: %v", chatJID, err)
 				}
 			} else if !v.IsFromMe {
-				// someone else's receipt for messages we sent: delivered, read or played
-				kind := map[types.ReceiptType]string{types.ReceiptTypeDelivered: "delivered",
-					types.ReceiptTypeRead: "read", types.ReceiptTypePlayed: "played"}[v.Type]
-				if kind != "" {
-					chatJID := resolveLIDChat(client, v.Chat, v.SenderAlt, v.RecipientAlt, v.IsFromMe).String()
-					reader := resolveUserJID(client, v.Sender, v.SenderAlt).User
-					ids := make([]string, len(v.MessageIDs))
-					for i, id := range v.MessageIDs {
-						ids[i] = string(id)
-					}
-					if err := messageStore.StoreReceipt(chatJID, reader, kind, ids, v.Timestamp); err != nil {
-						logger.Warnf("Failed to store receipt for %s: %v", chatJID, err)
-					}
-				}
+				storeOthersReceipt(client, messageStore, v, logger)
 			}
 
 		case *events.GroupInfo:

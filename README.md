@@ -239,17 +239,18 @@ automatically.
 
 Who received and who read a message you sent (WhatsApp's ticks). The bridge
 records the receipts other people send for your messages (delivered, read, played
-for voice notes) in the `receipts` table of `messages.db`; this tool returns each
-reader's furthest status and when it first arrived.
+for voice notes) in the `receipts` table of `messages.db`; this tool returns one
+entry per reader with their furthest `status` and when each receipt first arrived
+(`delivered_at`, `read_at`, `played_at`, `null` when not received).
 
 **Parameters:**
 
 - `message_id` (required): ID of a message you sent
-- `chat_jid` (required): JID of its chat (1:1 or group)
+- `chat_jid` (optional): JID of its chat (1:1 or group); message IDs are unique in practice
 
 Receipts are recorded from the bridge version that tracks them onward (WhatsApp
-doesn't resend old ones). People who turned read receipts off only ever show as
-delivered.
+doesn't resend old ones), so an empty list also means "no receipt has arrived yet".
+People who turned read receipts off only ever show as delivered.
 
 **Natural Language Examples:**
 
@@ -307,6 +308,10 @@ attachments sent by older bridge versions or prevent WhatsApp media expiry.
 - `recipient` (required): Phone number or group JID
 - `file_path` (required): Path to the file
 - `caption` (optional): Caption for the media
+- `quoted_message_id` (optional): ID of a message in the same chat to quote; the file
+  arrives as a reply to it (the preview is that message's stored text)
+- `quoted_sender_jid` (optional): Full JID of the quoted message's author. Needed for
+  group replies to someone else's message; not needed when quoting your own
 
 The bridge only reads files inside configured media roots. By default this is
 `~/.local/share/whatsapp-mcp/outbox`; set `WHATSAPP_MEDIA_ROOTS` to allow
@@ -323,6 +328,9 @@ Send a voice message (automatically converts to Opus .ogg format).
 
 - `recipient` (required): Phone number or group JID
 - `file_path` (required): Path to audio file
+- `quoted_message_id` (optional): ID of a message in the same chat to reply to with the
+  voice message
+- `quoted_sender_jid` (optional): As for `send_file`
 
 Converted audio is sent through the same media-path confinement as
 `send_file`.
