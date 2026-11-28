@@ -998,6 +998,7 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 		ON CONFLICT(id, chat_jid) DO UPDATE SET
 			sender = excluded.sender,
 			content = CASE
+				WHEN messages.edited_at IS NOT NULL THEN messages.content
 				WHEN excluded.media_type = 'audio' AND excluded.content = ''
 					AND messages.media_type = 'audio' AND messages.content LIKE '[transcript (%'
 				THEN messages.content
@@ -1041,15 +1042,26 @@ func (store *MessageStore) MarkMessageDeleted(messageID, chatJID string, deleted
 // Edits older than one already applied are ignored. Unknown targets are a
 // silent no-op, like MarkMessageDeleted. edited_at is stored in UTC so the
 // TEXT comparison orders instants correctly across UTC-offset (DST) changes.
-func (store *MessageStore) MarkMessageEdited(messageID, chatJID, newContent string, editedAt time.Time) error {
+//
+// whatsmeow does not check who sent an edit, so the row is only touched when
+// the editor is its author: our own edit (editorIsFromMe) must target one of
+// our messages, any other edit must come from the stored sender. Anything
+// else is dropped (applied=false). editorSender must be resolved the way
+// handleMessage resolves the stored sender; a LID/phone mismatch drops the edit.
+func (store *MessageStore) MarkMessageEdited(messageID, chatJID, newContent string, editedAt time.Time, editorIsFromMe bool, editorSender string) (applied bool, err error) {
 	editedAt = editedAt.UTC()
-	_, err := store.db.Exec(
+	res, err := store.db.Exec(
 		`UPDATE messages SET original_content = COALESCE(original_content, content),
 		   content = ?, edited_at = ?
-		 WHERE id = ? AND chat_jid = ? AND (edited_at IS NULL OR edited_at <= ?)`,
-		newContent, editedAt, messageID, chatJID, editedAt,
+		 WHERE id = ? AND chat_jid = ? AND (edited_at IS NULL OR edited_at <= ?)
+		   AND is_from_me = ? AND (is_from_me = 1 OR sender = ?)`,
+		newContent, editedAt, messageID, chatJID, editedAt, editorIsFromMe, editorSender,
 	)
-	return err
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 // Get messages from a chat
@@ -1598,8 +1610,13 @@ func handleMessageEdit(client *whatsmeow.Client, messageStore *MessageStore, evt
 	if targetID == "" || newContent == "" {
 		return
 	}
-	if err := messageStore.MarkMessageEdited(targetID, chatJID, newContent, evt.Info.Timestamp); err != nil {
+	editor := resolveUserJID(client, evt.Info.Sender, senderAltForMessage(client, evt.Info)).User
+	applied, err := messageStore.MarkMessageEdited(targetID, chatJID, newContent, evt.Info.Timestamp, evt.Info.IsFromMe, editor)
+	if err != nil {
 		logger.Warnf("Failed to record edit of message %s in %s: %v", targetID, chatJID, err)
+	} else if !applied {
+		// Also fires for unknown targets and stale edits, so keep it quiet.
+		logger.Debugf("Ignored edit of message %s in %s by %s: unknown target, stale, or editor is not the author", targetID, chatJID, editor)
 	}
 }
 
