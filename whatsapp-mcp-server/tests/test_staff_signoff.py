@@ -24,9 +24,47 @@ def test_leaves_empty_message_alone():
 
 def test_env_wins(monkeypatch):
     monkeypatch.setenv("HW_STAFF_SIGNOFF", "- Halo (Gemma 4 e4b)")
+    monkeypatch.setenv("HW_CUSTOMERS_FILE", "/nonexistent/customers.json")
     assert staff_signoff.lookup_staff_signoff("120363@g.us") == "- Halo (Gemma 4 e4b)"
     out = staff_signoff.apply_staff_signoff("On it.", "120363@g.us")
     assert out.endswith("- Halo (Gemma 4 e4b)")
+
+
+def test_kay_chat_beats_wake_signoff(monkeypatch, tmp_path):
+    """A Bark schedule signs Spark to Chris, then messages the lead. The lead stays Kay."""
+    path = tmp_path / "customers.json"
+    path.write_text(
+        json.dumps(
+            {
+                "customers": [
+                    {
+                        "chat_jid": "447932686877@s.whatsapp.net",
+                        "signoff": "- Kay",
+                        "show_model_in_signoff": False,
+                    },
+                    {
+                        "chat_jid": "447817252183@s.whatsapp.net",
+                        "signoff": "- Spark",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HW_CUSTOMERS_FILE", str(path))
+    monkeypatch.setenv("HW_STAFF_SIGNOFF", "- Spark (Grok 4.7 - high)")
+    lead = "447932686877@s.whatsapp.net"
+    assert staff_signoff.lookup_staff_signoff(lead) == "- Kay"
+    assert staff_signoff.lookup_staff_signoff("447932686877") == "- Kay"
+    stamped = staff_signoff.apply_staff_signoff(
+        "Hi Inty, it's Kay from Happy Webs.\n\n- Spark (Grok 4.7 - high)",
+        lead,
+    )
+    assert stamped.endswith("- Kay")
+    assert "Spark" not in stamped
+    assert "Grok" not in stamped
+    boss = staff_signoff.apply_staff_signoff("Afternoon check.", "447817252183@s.whatsapp.net")
+    assert boss.endswith("- Spark (Grok 4.7 - high)")
 
 
 def test_state_file_by_jid(monkeypatch, tmp_path):

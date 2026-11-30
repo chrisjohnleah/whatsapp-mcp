@@ -3,6 +3,10 @@
 Chris 2026-08-28: every agent, every chat. Employee wakes export HW_STAFF_SIGNOFF
 and write staff-signoff.json. send_message / send_file captions must apply it so
 a model cannot ship `- Webby (Billy)` without the brain that actually wrote it.
+
+A mapped chat with show_model_in_signoff false (Bark leads sign a bare `- Kay`)
+wins over that wake stamp. The afternoon Bark job signs Spark to Chris, then
+messages the lead. The lead must not inherit Spark or the model name.
 """
 
 from __future__ import annotations
@@ -45,7 +49,9 @@ def internal_protocol_reason(message: str) -> str:
 
 
 _STATE_DEFAULT = Path.home() / "Library/Application Support/happywebs-employees-runtime/staff-signoff.json"
+_CUSTOMERS_DEFAULT = Path.home() / "Repositories/happywebs-employees/company/runtime/customers.json"
 _MAX_AGE_S = 6 * 3600
+_BARE = {"", "none", "null", "(none)"}
 
 
 def _state_path() -> Path:
@@ -53,7 +59,49 @@ def _state_path() -> Path:
     return Path(override) if override else _STATE_DEFAULT
 
 
+def _customers_path() -> Path:
+    override = os.getenv("HW_CUSTOMERS_FILE", "").strip()
+    return Path(override) if override else _CUSTOMERS_DEFAULT
+
+
+def _normalise_jid(recipient: str) -> str:
+    jid = (recipient or "").strip()
+    if jid and "@" not in jid:
+        jid = f"{jid}@s.whatsapp.net"
+    return jid
+
+
+def chat_persona_signoff(recipient: str = "") -> str:
+    """Bare sign-off for a chat that must not show the model. Empty if none."""
+    jid = _normalise_jid(recipient)
+    if not jid:
+        return ""
+    path = _customers_path()
+    if not path.is_file():
+        return ""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return ""
+    customers = data.get("customers") if isinstance(data, dict) else None
+    if not isinstance(customers, list):
+        return ""
+    for row in customers:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("chat_jid") or "").strip() != jid:
+            continue
+        if row.get("show_model_in_signoff") is not False:
+            return ""
+        sign = str(row.get("signoff") or "").strip()
+        return "" if sign.lower() in _BARE else sign
+    return ""
+
+
 def lookup_staff_signoff(recipient: str = "") -> str:
+    persona = chat_persona_signoff(recipient)
+    if persona:
+        return persona
     env = os.getenv("HW_STAFF_SIGNOFF", "").strip()
     if env:
         return env
