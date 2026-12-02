@@ -4,9 +4,12 @@ Chris 2026-08-28: every agent, every chat. Employee wakes export HW_STAFF_SIGNOF
 and write staff-signoff.json. send_message / send_file captions must apply it so
 a model cannot ship `- Webby (Billy)` without the brain that actually wrote it.
 
-A mapped chat with show_model_in_signoff false (Bark leads sign a bare `- Kay`)
-wins over that wake stamp. The afternoon Bark job signs Spark to Chris, then
-messages the lead. The lead must not inherit Spark or the model name.
+Chris 2026-12-02: the model shows on EVERY staff sign-off, no exemptions.
+A mapped persona chat (persona_signoff true, or the legacy
+show_model_in_signoff false spelling — Bark leads are spoken to as Kay)
+overrides only the name: the afternoon Bark job signs Spark to Chris, then
+messages the lead as Kay, with the same brain suffix. The lead must not
+inherit the Spark name, but the model still shows.
 """
 
 from __future__ import annotations
@@ -72,7 +75,7 @@ def _normalise_jid(recipient: str) -> str:
 
 
 def chat_persona_signoff(recipient: str = "") -> str:
-    """Bare sign-off for a chat that must not show the model. Empty if none."""
+    """Persona name for a mapped chat (e.g. Kay on Bark leads). Empty if none."""
     jid = _normalise_jid(recipient)
     if not jid:
         return ""
@@ -91,17 +94,19 @@ def chat_persona_signoff(recipient: str = "") -> str:
             continue
         if str(row.get("chat_jid") or "").strip() != jid:
             continue
-        if row.get("show_model_in_signoff") is not False:
+        if not (row.get("persona_signoff") is True or row.get("show_model_in_signoff") is False):
             return ""
         sign = str(row.get("signoff") or "").strip()
         return "" if sign.lower() in _BARE else sign
     return ""
 
 
-def lookup_staff_signoff(recipient: str = "") -> str:
-    persona = chat_persona_signoff(recipient)
-    if persona:
-        return persona
+def _brain_suffix(stamp: str) -> str:
+    idx = stamp.find("(")
+    return stamp[idx:] if idx >= 0 else ""
+
+
+def _wake_stamp(recipient: str = "") -> str:
     env = os.getenv("HW_STAFF_SIGNOFF", "").strip()
     if env:
         return env
@@ -125,6 +130,17 @@ def lookup_staff_signoff(recipient: str = "") -> str:
     # No row for this chat means no stamp. Borrowing another chat's sign-off
     # put "- Hex (Sol 5.6 - high)" on a message in a different chat.
     return ""
+
+
+def lookup_staff_signoff(recipient: str = "") -> str:
+    stamp = _wake_stamp(recipient)
+    persona = chat_persona_signoff(recipient)
+    if persona:
+        # Persona overrides the name only; the model still shows
+        # (Chris 2026-12-02: no bare-name exemptions).
+        suffix = _brain_suffix(stamp)
+        return f"{persona} {suffix}" if suffix and "(" not in persona else persona
+    return stamp
 
 
 def ensure_signed_message(message: str, signoff: str) -> str:

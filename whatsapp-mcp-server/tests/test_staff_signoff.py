@@ -30,8 +30,12 @@ def test_env_wins(monkeypatch):
     assert out.endswith("- Halo (Gemma 4 e4b)")
 
 
-def test_kay_chat_beats_wake_signoff(monkeypatch, tmp_path):
-    """A Bark schedule signs Spark to Chris, then messages the lead. The lead stays Kay."""
+def test_kay_chat_names_persona_but_keeps_model(monkeypatch, tmp_path):
+    """A Bark schedule signs Spark to Chris, then messages the lead as Kay.
+
+    The persona changes the name only: the lead sees Kay plus the brain
+    suffix, never Spark (Chris 2026-12-02: model on every sign-off).
+    """
     path = tmp_path / "customers.json"
     path.write_text(
         json.dumps(
@@ -54,15 +58,14 @@ def test_kay_chat_beats_wake_signoff(monkeypatch, tmp_path):
     monkeypatch.setenv("HW_CUSTOMERS_FILE", str(path))
     monkeypatch.setenv("HW_STAFF_SIGNOFF", "- Spark (Grok 4.7 - high)")
     lead = "447932686877@s.whatsapp.net"
-    assert staff_signoff.lookup_staff_signoff(lead) == "- Kay"
-    assert staff_signoff.lookup_staff_signoff("447932686877") == "- Kay"
+    assert staff_signoff.lookup_staff_signoff(lead) == "- Kay (Grok 4.7 - high)"
+    assert staff_signoff.lookup_staff_signoff("447932686877") == "- Kay (Grok 4.7 - high)"
     stamped = staff_signoff.apply_staff_signoff(
         "Hi Inty, it's Kay from Happy Webs.\n\n- Spark (Grok 4.7 - high)",
         lead,
     )
-    assert stamped.endswith("- Kay")
+    assert stamped.endswith("- Kay (Grok 4.7 - high)")
     assert "Spark" not in stamped
-    assert "Grok" not in stamped
     boss = staff_signoff.apply_staff_signoff("Afternoon check.", "447817252183@s.whatsapp.net")
     assert boss.endswith("- Spark (Grok 4.7 - high)")
 
