@@ -365,3 +365,68 @@ def test_send_message_blocked_for_readonly_seat(monkeypatch):
     success, message = whatsapp.send_message("12025551234@s.whatsapp.net", "Hello!")
     assert success is False
     assert "WA_SEND_DISABLED" in message
+
+
+def test_send_message_blocks_when_worker_guard_refuses(monkeypatch):
+    """A live-promise or no-access reason must not reach the bridge."""
+    calls = []
+    monkeypatch.setenv("WHATSAPP_BRIDGE_TOKEN", "test-token")
+    monkeypatch.setattr(
+        whatsapp,
+        "_workers_live_block",
+        lambda recipient, message: "worker abc not deployed",
+    )
+
+    def fake_post(url, json=None, headers=None):
+        calls.append(json)
+        return DummyResponse()
+
+    monkeypatch.setattr(whatsapp.requests, "post", fake_post)
+    success, message = whatsapp.send_message(
+        "120363000000000001@g.us",
+        "Going live. Refresh the Hub.",
+    )
+    assert success is False
+    assert "outbound blocked" in message
+    assert calls == []
+
+
+def test_send_file_blocks_when_worker_guard_refuses(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setenv("WHATSAPP_BRIDGE_TOKEN", "test-token")
+    monkeypatch.setattr(
+        whatsapp,
+        "_workers_live_block",
+        lambda recipient, message: "cannot reach the files",
+    )
+    media = tmp_path / "logo.png"
+    media.write_bytes(b"png")
+
+    def fake_post(url, json=None, headers=None):
+        calls.append(json)
+        return DummyResponse()
+
+    monkeypatch.setattr(whatsapp.requests, "post", fake_post)
+    success, message = whatsapp.send_file(
+        "120363000000000001@g.us",
+        str(media),
+        caption="I can't reach the Hub's files from here yet",
+    )
+    assert success is False
+    assert "outbound blocked" in message
+    assert calls == []
+
+
+def test_send_message_posts_when_worker_guard_allows(monkeypatch):
+    calls = []
+    monkeypatch.setenv("WHATSAPP_BRIDGE_TOKEN", "test-token")
+    monkeypatch.setattr(whatsapp, "_workers_live_block", lambda recipient, message: None)
+
+    def fake_post(url, json=None, headers=None):
+        calls.append(json)
+        return DummyResponse()
+
+    monkeypatch.setattr(whatsapp.requests, "post", fake_post)
+    success, _ = whatsapp.send_message("120363000000000001@g.us", "Hello Lee")
+    assert success is True
+    assert len(calls) == 1

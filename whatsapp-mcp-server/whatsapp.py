@@ -2,6 +2,8 @@ import json
 import os
 import os.path
 import sqlite3
+import subprocess
+import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1282,6 +1284,43 @@ def _quoted_block_reason(recipient: str, quoted_message_id: str) -> str | None:
     return None
 
 
+def _workers_live_block(recipient: str, message: str) -> str | None:
+    """Refuse a live promise or a claim that this wake cannot reach its repo.
+
+    The check lives in happywebs-employees. A missing script, a timeout, or
+    any exit other than 3 allows the send. A crashed check must not black-hole chat.
+    """
+    script = os.environ.get(
+        "HW_OUTBOUND_GUARD",
+        os.path.expanduser(
+            "~/Repositories/happywebs-employees/scripts/wa-outbound-guard.py"
+        ),
+    )
+    if not script or not os.path.isfile(script):
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                script,
+                "--workers-live",
+                "--message",
+                message or "",
+                "--recipient",
+                recipient or "",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 3:
+        return None
+    err = (proc.stderr or "").strip().splitlines()
+    return err[-1] if err else "outbound guard refused"
+
+
 def send_message(
     recipient: str,
     message: str,
@@ -1302,6 +1341,10 @@ def send_message(
         reason = staff_signoff.internal_protocol_reason(message)
         if reason:
             return False, "outbound blocked: internal protocol"
+
+        block = _workers_live_block(recipient, message)
+        if block:
+            return False, f"outbound blocked: {block}"
 
         # HARD (2026-11-19): a quote-reply must name a real message in this
         # chat. Fixture ids (MSG-*) from a test harness reached the live
@@ -1371,6 +1414,9 @@ def send_file(
             caption = staff_signoff.apply_staff_signoff(caption, recipient)
             if staff_signoff.internal_protocol_reason(caption):
                 return False, "outbound blocked: internal protocol"
+            block = _workers_live_block(recipient, caption)
+            if block:
+                return False, f"outbound blocked: {block}"
 
         # Same fail-closed quote check as send_message: the id must be a real message in this chat.
         if quoted_message_id:
@@ -1585,6 +1631,9 @@ def edit_message(chat_jid: str, message_id: str, new_text: str) -> tuple[bool, s
     new_text = staff_signoff.apply_staff_signoff(new_text, chat_jid)  # keep the staff sign-off, as send_message does
     if staff_signoff.internal_protocol_reason(new_text):
         return False, "outbound blocked: internal protocol"
+    block = _workers_live_block(chat_jid, new_text)
+    if block:
+        return False, f"outbound blocked: {block}"
     return _change_own_message("edit", chat_jid, message_id, {"text": new_text})
 
 
