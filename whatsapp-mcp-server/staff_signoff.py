@@ -161,4 +161,10 @@ def ensure_signed_message(message: str, signoff: str) -> str:
 
 
 def apply_staff_signoff(message: str, recipient: str = "") -> str:
+    # Chris 2026-12-10: Chris's personal number never carries a staff sign-off.
+    # Both servers share staff-signoff.json keyed by chat, so a Webby wake on the
+    # business number stamped a personal-number message to the same contact.
+    # Only the business launcher (run-whatsapp-business-mcp.sh) opts in.
+    if os.getenv("WA_STAFF_SIGNOFF", "").strip() != "1":
+        return message
     return ensure_signed_message(message, lookup_staff_signoff(recipient))

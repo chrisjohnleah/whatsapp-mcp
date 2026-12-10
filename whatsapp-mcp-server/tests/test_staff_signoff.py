@@ -1,6 +1,19 @@
 import json
 
+import pytest
+
 import staff_signoff
+
+
+@pytest.fixture(autouse=True)
+def _business_server(monkeypatch):
+    monkeypatch.setenv("WA_STAFF_SIGNOFF", "1")
+
+
+def test_personal_server_never_signs(monkeypatch):
+    monkeypatch.delenv("WA_STAFF_SIGNOFF")
+    monkeypatch.setenv("HW_STAFF_SIGNOFF", "- Webby (Gemini 4 Neon - medium)")
+    assert staff_signoff.apply_staff_signoff("On it.", "447708073851@s.whatsapp.net") == "On it."
 
 
 def test_replaces_legacy_face_signoff():
