@@ -16,6 +16,9 @@ from whatsapp import (
     msg_to_dict,
 )
 from whatsapp import (
+    create_group as whatsapp_create_group,
+)
+from whatsapp import (
     delete_message as whatsapp_delete_message,
 )
 from whatsapp import (
@@ -71,6 +74,12 @@ from whatsapp import (
 )
 from whatsapp import (
     send_reaction as whatsapp_send_reaction,
+)
+from whatsapp import (
+    set_group_name as whatsapp_set_group_name,
+)
+from whatsapp import (
+    update_group_participants as whatsapp_update_group_participants,
 )
 
 # Initialize FastMCP server. Env-var handling is deferred to the __main__ block
@@ -434,6 +443,59 @@ def send_reaction(
     """
     success, status_message = whatsapp_send_reaction(recipient, message_id, emoji, from_me, sender_jid)
     return {"success": success, "message": status_message}
+
+
+@mcp.tool()
+def create_group(name: str, participants: list[str] | None = None) -> dict[str, Any]:
+    """Create a WhatsApp group. WhatsApp invites every participant at once, so only do this
+    when the user asked for this exact group with these exact people.
+
+    Args:
+        name: The group name (everyone in the group sees it)
+        participants: People to add, as phone numbers with country code but no + (e.g.
+                      "447700900001") or user JIDs (e.g. "447700900001@s.whatsapp.net").
+                      Leave empty to create a group with only this account in it.
+
+    Returns:
+        success, a status message, the new group's `jid`, and `failed`: any participants
+        WhatsApp refused, with its error code (403 usually means their privacy settings
+        stop them being added)
+    """
+    success, status_message, data = whatsapp_create_group(name, participants)
+    return {"success": success, "message": status_message, **data}
+
+
+@mcp.tool()
+def update_group_participants(group_jid: str, action: str, participants: list[str]) -> dict[str, Any]:
+    """Add, remove, promote to admin, or demote from admin, people in a group. This account
+    must be a group admin. Adding people sends them an invite, so only do it when asked.
+
+    Args:
+        group_jid: The group JID (ends in @g.us)
+        action: "add", "remove", "promote" or "demote"
+        participants: Phone numbers with country code but no + (e.g. "447700900001") or user JIDs
+
+    Returns:
+        success (false if WhatsApp refused anyone), a status message, and `results`:
+        each participant with its error code (0 means done)
+    """
+    success, status_message, data = whatsapp_update_group_participants(group_jid, action, participants)
+    return {"success": success, "message": status_message, **data}
+
+
+@mcp.tool()
+def set_group_name(group_jid: str, name: str) -> dict[str, Any]:
+    """Rename a group. Every member sees the change. Only when asked.
+
+    Args:
+        group_jid: The group JID (ends in @g.us)
+        name: The new group name
+
+    Returns:
+        A dictionary containing success status and a status message
+    """
+    success, status_message, data = whatsapp_set_group_name(group_jid, name)
+    return {"success": success, "message": status_message, **data}
 
 
 # Edit/delete of our own sent messages is opt-in: only the Happy Webs business

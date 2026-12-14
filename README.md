@@ -365,6 +365,16 @@ only helps a client that can read the filesystem — use `view_media` otherwise.
 - `message_id` (required): ID of the message with media
 - `chat_jid` (required): JID of the chat containing the message
 
+### Group Administration
+
+`create_group`, `update_group_participants` and `set_group_name` change real groups: a new group sends invites and an add pulls people in, so use them only when asked.
+
+- `create_group(name, participants=[])`: phone numbers with country code and no `+`, or user JIDs. No participants makes a group of one. Returns the new `jid` and `failed`, the people WhatsApp refused with its error code.
+- `update_group_participants(group_jid, action, participants)`: `action` is `add`, `remove`, `promote` or `demote`. This account must be a group admin. `results` lists each participant with its error code (0 is fine); `success` is false if anyone was refused.
+- `set_group_name(group_jid, name)`: rename a group.
+
+The bridge endpoints (`POST /api/group/create`, `/api/group/participants`, `/api/group/name`) sit behind the same token and Host checks as `/api/send`. The bridge validates JIDs and refuses internal-protocol text in a name; an unconnected bridge answers 503 `Not connected to WhatsApp`. `WA_SEND_DISABLED=1` blocks all three tools. Every attempt, refused ones included, writes one `[group-admin-audit] {...}` JSON line to the bridge log.
+
 ### Typing/Presence Operations
 
 #### `get_typing_state`

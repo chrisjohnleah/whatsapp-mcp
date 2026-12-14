@@ -1,6 +1,7 @@
 import json
 import os
 import os.path
+import re
 import sqlite3
 import subprocess
 import sys
@@ -1640,6 +1641,132 @@ def edit_message(chat_jid: str, message_id: str, new_text: str) -> tuple[bool, s
 def delete_message(chat_jid: str, message_id: str) -> tuple[bool, str]:
     """Delete a message we sent for everyone (WhatsApp allows it for about 2 days)."""
     return _change_own_message("revoke", chat_jid, message_id, {})
+
+
+GROUP_PARTICIPANT_ACTIONS = ("add", "remove", "promote", "demote")
+
+
+def _normalise_group_members(participants: list[str] | None) -> tuple[list[str], str]:
+    """Phone numbers lose spaces, dashes and a leading +; JIDs pass through. The bridge
+    does the real validation (it is the authority); this only tidies what a model types."""
+    members: list[str] = []
+    for raw in participants or []:
+        entry = str(raw).strip()
+        if "@" not in entry:
+            entry = re.sub(r"[\s\-()]", "", entry).lstrip("+")
+        if not entry:
+            return [], "participants must not contain an empty entry"
+        if entry not in members:
+            members.append(entry)
+    return members, ""
+
+
+def _group_post(path: str, payload: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    """POST to a bridge /group/<path> endpoint. Returns (ok, error message, JSON body).
+    The caller has already refused under WA_SEND_DISABLED; nothing here sends."""
+    try:
+        response = requests.post(
+            f"{WHATSAPP_API_BASE_URL}/group/{path}",
+            json=payload,
+            headers=_bridge_headers(),
+            timeout=60,
+        )
+        try:
+            data = response.json()
+        except ValueError:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        if response.status_code == 200:
+            return True, "", data
+        detail = str(data.get("error") or response.text).strip()
+        if response.status_code in (400, 403, 404, 409):
+            return False, f"refused: {detail}", {}
+        return False, f"Error: HTTP {response.status_code} - {detail}", {}
+    except requests.RequestException as e:
+        return False, f"Request error: {str(e)}", {}
+    except Exception as e:
+        return False, f"Unexpected error: {str(e)}", {}
+
+
+def _describe_failed(failed: list[dict[str, Any]]) -> str:
+    return ", ".join(f"{f.get('jid', '?')} (code {f.get('error', '?')})" for f in failed)
+
+
+def create_group(name: str, participants: list[str] | None = None) -> tuple[bool, str, dict[str, Any]]:
+    """Create a WhatsApp group; WhatsApp invites the participants at once.
+
+    Returns (success, message, data) where data holds the new group's `jid` and any
+    participants WhatsApp refused in `failed`. With no participants the group has only us.
+    """
+    if _send_disabled():
+        return False, "outbound blocked: WA_SEND_DISABLED (read-only seat)", {}
+    name = (name or "").strip()
+    if not name:
+        return False, "name must be provided", {}
+    if staff_signoff.internal_protocol_reason(name):
+        return False, "outbound blocked: internal protocol", {}
+    members, error = _normalise_group_members(participants)
+    if error:
+        return False, error, {}
+    ok, error, data = _group_post("create", {"name": name, "participants": members})
+    if not ok:
+        return False, error, {}
+    jid = data.get("jid", "")
+    failed = data.get("failed") or []
+    message = f"Group created: {jid}"
+    if failed:
+        message += f". WhatsApp refused {len(failed)} participant(s): {_describe_failed(failed)}"
+    return True, message, {"jid": jid, "failed": failed}
+
+
+def update_group_participants(group_jid: str, action: str, participants: list[str]) -> tuple[bool, str, dict[str, Any]]:
+    """Add, remove, promote (to admin) or demote people in a group. We must be an admin.
+
+    Returns (success, message, data); success is False if WhatsApp refused any participant,
+    and data["results"] lists each one with its error code (0 is fine).
+    """
+    if _send_disabled():
+        return False, "outbound blocked: WA_SEND_DISABLED (read-only seat)", {}
+    group_jid = (group_jid or "").strip()
+    if not group_jid.endswith("@g.us"):
+        return False, "group_jid must be a group JID ending in @g.us", {}
+    action = (action or "").strip().lower()
+    if action not in GROUP_PARTICIPANT_ACTIONS:
+        return False, f"action must be one of: {', '.join(GROUP_PARTICIPANT_ACTIONS)}", {}
+    members, error = _normalise_group_members(participants)
+    if error or not members:
+        return False, error or "participants must be provided", {}
+    ok, error, data = _group_post("participants", {"jid": group_jid, "action": action, "participants": members})
+    if not ok:
+        return False, error, {}
+    results = data.get("results") or []
+    refused = [r for r in results if r.get("error")]
+    if not data.get("ok", False) or refused:
+        return (
+            False,
+            f"{action}: WhatsApp refused {len(refused)} of {len(results)}: {_describe_failed(refused)}",
+            {"results": results},
+        )
+    return True, f"{action}: {len(results)} participant(s) done", {"results": results}
+
+
+def set_group_name(group_jid: str, name: str) -> tuple[bool, str, dict[str, Any]]:
+    """Rename a group. WhatsApp shows the change to every member; we may need to be an admin."""
+    if _send_disabled():
+        return False, "outbound blocked: WA_SEND_DISABLED (read-only seat)", {}
+    group_jid = (group_jid or "").strip()
+    if not group_jid.endswith("@g.us"):
+        return False, "group_jid must be a group JID ending in @g.us", {}
+    name = (name or "").strip()
+    if not name:
+        return False, "name must be provided", {}
+    if staff_signoff.internal_protocol_reason(name):
+        return False, "outbound blocked: internal protocol", {}
+    ok, error, data = _group_post("name", {"jid": group_jid, "name": name})
+    if not ok:
+        return False, error, {}
+    return True, f"Group renamed to {data.get('name', name)}", {"jid": group_jid}
 
 
 def mark_as_read(

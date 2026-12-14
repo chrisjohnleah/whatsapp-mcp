@@ -2776,6 +2776,7 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 	registerHistoryEndpoint(mux, auth, client, messageStore)
 	registerOwnMessageEndpoints(mux, auth, client, messageStore)
 	mux.HandleFunc("/api/group-profile", auth(groupProfileHandler(client, messageStore)))
+	registerGroupAdminEndpoints(mux, auth, client) // /api/group/{create,participants,name}, see group_admin.go
 
 	// Health check endpoint
 	mux.HandleFunc("/api/health", auth(func(w http.ResponseWriter, r *http.Request) {
