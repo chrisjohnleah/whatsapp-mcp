@@ -793,8 +793,16 @@ def transcribe_audio(message_id: str, chat_jid: str, force: bool = False) -> dic
 
 
 def shutdown_handler(signum, frame):
-    """Handle shutdown signals gracefully to prevent zombie processes."""
-    sys.exit(0)
+    """Exit on SIGINT/SIGTERM without interpreter finalization.
+
+    sys.exit(0) finalizes CPython while the stdio transport's buffered
+    stdout writer still exists, which intermittently aborts in
+    _enter_buffered_busy and pops a crash dialog when the client ends
+    the session. This server holds no state that needs finalizers (the
+    bridge and SQLite are written per tool call), so hard-exit like
+    the parent watchdog does.
+    """
+    os._exit(0)
 
 
 if __name__ == "__main__":
@@ -822,4 +830,10 @@ if __name__ == "__main__":
 
     if transport == "stdio":
         install_stdio_parent_watchdog("WHATSAPP_PARENT_WATCHDOG_S", parent_pid=parent_pid)
+        try:
+            mcp.run(transport=transport)
+        except SystemExit as exc:
+            os._exit(exc.code if isinstance(exc.code, int) else 0)
+        # Normal stdin-EOF return: skip finalizers too (see shutdown_handler).
+        os._exit(0)
     mcp.run(transport=transport)
