@@ -80,8 +80,15 @@ def convert_to_opus_ogg_temp(input_file, bitrate="32k", sample_rate=24000):
         FileNotFoundError: If the input file doesn't exist
         RuntimeError: If the ffmpeg conversion fails
     """
+    # The bridge only reads media_path inside its media folders, so convert inside the first one,
+    # and only convert files that already live in one.
+    raw = os.getenv("WHATSAPP_MEDIA_ROOTS", "").strip() or os.path.expanduser("~/.local/share/whatsapp-mcp/outbox")
+    roots = [os.path.realpath(r.strip()) for r in raw.split(os.pathsep) if os.path.isabs(r.strip())]
+    if not any(os.path.realpath(input_file).startswith(r + os.sep) for r in roots):
+        raise ValueError(f"{input_file} is outside the media folders ({os.pathsep.join(roots)}); move it into one")
+
     # Create a temporary file with .ogg extension
-    temp_file = tempfile.NamedTemporaryFile(suffix=".ogg", delete=False)
+    temp_file = tempfile.NamedTemporaryFile(suffix=".ogg", delete=False, dir=roots[0])
     temp_file.close()
 
     try:
